@@ -1,0 +1,1882 @@
+name: Build APK
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Create project files
+        run: |
+          mkdir -p $(dirname 'app/build.gradle.kts')
+          cat > 'app/build.gradle.kts' <<'REC_EOF_MARKER'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+          android {
+              namespace = "com.renjana.recorder"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.renjana.recorder"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "1.1"
+              }
+              buildFeatures { compose = true }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.09.03"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.2")
+          }
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/AndroidManifest.xml')
+          cat > 'app/src/main/AndroidManifest.xml' <<'REC_EOF_MARKER'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.App">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity
+                      android:name=".CaptureActivity"
+                      android:exported="false"
+                      android:excludeFromRecents="true"
+                      android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+                  <service
+                      android:name=".RecorderService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection|microphone" />
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="floating_screen_recorder_controls" />
+                  </service>
+              </application>
+          </manifest>
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/java/com/renjana/recorder/AudioCapture.kt')
+          cat > 'app/src/main/java/com/renjana/recorder/AudioCapture.kt' <<'REC_EOF_MARKER'
+          package com.renjana.recorder
+
+          import android.annotation.SuppressLint
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioPlaybackCaptureConfiguration
+          import android.media.AudioRecord
+          import android.media.MediaCodec
+          import android.media.MediaCodecInfo
+          import android.media.MediaFormat
+          import android.media.MediaMuxer
+          import android.media.MediaRecorder
+          import android.media.projection.MediaProjection
+          import java.io.File
+          import java.nio.ByteOrder
+
+          /** Merekam suara sistem (dan/atau mikrofon), dicampur lalu di-encode ke AAC (.m4a). Jeda = tidak merekam sama sekali. */
+          class AudioCapture(
+              private val projection: MediaProjection,
+              private val useMic: Boolean,
+              private val useSys: Boolean,
+              private val outFile: File
+          ) {
+              private val rate = 44100
+              private val frames = 1024
+              @Volatile private var paused = false
+              @Volatile private var stopping = false
+              @Volatile var failed: String? = null
+              private var thread: Thread? = null
+
+              private var sysRec: AudioRecord? = null
+              private var micRec: AudioRecord? = null
+              private var codec: MediaCodec? = null
+              private var muxer: MediaMuxer? = null
+              private var trackIdx = -1
+              private var muxStarted = false
+              private var totalFrames = 0L
+              private val info = MediaCodec.BufferInfo()
+
+              @SuppressLint("MissingPermission")
+              fun start() {
+                  try {
+                      if (useSys) {
+                          val cfg = AudioPlaybackCaptureConfiguration.Builder(projection)
+                              .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                              .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                              .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                              .build()
+                          val fmt = AudioFormat.Builder()
+                              .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                              .setSampleRate(rate)
+                              .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                              .build()
+                          val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+                          val r = AudioRecord.Builder()
+                              .setAudioPlaybackCaptureConfig(cfg)
+                              .setAudioFormat(fmt)
+                              .setBufferSizeInBytes(maxOf(min, 16384) * 2)
+                              .build()
+                          if (r.state != AudioRecord.STATE_INITIALIZED) throw IllegalStateException("Suara sistem tidak tersedia")
+                          sysRec = r
+                      }
+                      if (useMic) {
+                          val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                          val r = AudioRecord(
+                              MediaRecorder.AudioSource.MIC, rate, AudioFormat.CHANNEL_IN_MONO,
+                              AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 8192) * 2
+                          )
+                          if (r.state != AudioRecord.STATE_INITIALIZED) throw IllegalStateException("Mikrofon tidak tersedia")
+                          micRec = r
+                      }
+                      val mf = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, 2)
+                      mf.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                      mf.setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                      mf.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+                      val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                      c.configure(mf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                      c.start()
+                      codec = c
+                      muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                      sysRec?.startRecording()
+                      micRec?.startRecording()
+                  } catch (e: Exception) {
+                      cleanup()
+                      throw e
+                  }
+                  thread = Thread { loop() }.apply { name = "renjana-audio"; start() }
+              }
+
+              fun pause() { paused = true }
+              fun resume() { paused = false }
+
+              fun stop() {
+                  stopping = true
+                  try { thread?.join(8000) } catch (e: Exception) { }
+              }
+
+              private fun loop() {
+                  try {
+                      val sysBuf = ShortArray(frames * 2)
+                      val micBuf = ShortArray(frames)
+                      val mix = ShortArray(frames * 2)
+                      val gain = if (sysRec != null && micRec != null) 0.8f else 1f
+                      var recActive = true
+                      while (!stopping) {
+                          if (paused) {
+                              if (recActive) {
+                                  try { sysRec?.stop() } catch (e: Exception) { }
+                                  try { micRec?.stop() } catch (e: Exception) { }
+                                  recActive = false
+                              }
+                              Thread.sleep(20)
+                              continue
+                          }
+                          if (!recActive) {
+                              sysRec?.startRecording()
+                              micRec?.startRecording()
+                              recActive = true
+                          }
+                          sysRec?.let { r ->
+                              val n = r.read(sysBuf, 0, sysBuf.size, AudioRecord.READ_BLOCKING)
+                              if (n < 0) throw IllegalStateException("Gagal membaca suara sistem ($n)")
+                              for (i in n until sysBuf.size) sysBuf[i] = 0
+                          }
+                          micRec?.let { r ->
+                              val n = r.read(micBuf, 0, micBuf.size, AudioRecord.READ_BLOCKING)
+                              if (n < 0) throw IllegalStateException("Gagal membaca mikrofon ($n)")
+                              for (i in n until micBuf.size) micBuf[i] = 0
+                          }
+                          for (i in 0 until frames) {
+                              var l = 0
+                              var r = 0
+                              if (sysRec != null) {
+                                  l += (sysBuf[2 * i] * gain).toInt()
+                                  r += (sysBuf[2 * i + 1] * gain).toInt()
+                              }
+                              if (micRec != null) {
+                                  l += micBuf[i]
+                                  r += micBuf[i]
+                              }
+                              mix[2 * i] = l.coerceIn(-32768, 32767).toShort()
+                              mix[2 * i + 1] = r.coerceIn(-32768, 32767).toShort()
+                          }
+                          feed(mix)
+                          drain(false)
+                      }
+                      finishStream()
+                  } catch (e: Throwable) {
+                      failed = e.message ?: "Audio gagal"
+                  } finally {
+                      cleanup()
+                  }
+              }
+
+              private fun feed(pcm: ShortArray) {
+                  val c = codec ?: return
+                  var idx = c.dequeueInputBuffer(10_000)
+                  var tries = 0
+                  while (idx < 0 && tries < 50) {
+                      drain(false)
+                      idx = c.dequeueInputBuffer(10_000)
+                      tries++
+                  }
+                  if (idx < 0) return
+                  val ib = c.getInputBuffer(idx) ?: return
+                  ib.clear()
+                  ib.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(pcm, 0, frames * 2)
+                  val pts = totalFrames * 1_000_000L / rate
+                  c.queueInputBuffer(idx, 0, frames * 4, pts, 0)
+                  totalFrames += frames
+              }
+
+              private fun finishStream() {
+                  val c = codec ?: return
+                  val idx = c.dequeueInputBuffer(100_000)
+                  if (idx >= 0) {
+                      c.queueInputBuffer(idx, 0, 0, totalFrames * 1_000_000L / rate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                      drain(true)
+                  }
+              }
+
+              private fun drain(waitEos: Boolean) {
+                  val c = codec ?: return
+                  val m = muxer ?: return
+                  var idle = 0
+                  while (true) {
+                      val oi = c.dequeueOutputBuffer(info, if (waitEos) 10_000 else 0)
+                      if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                          trackIdx = m.addTrack(c.outputFormat)
+                          m.start()
+                          muxStarted = true
+                      } else if (oi >= 0) {
+                          val ob = c.getOutputBuffer(oi)
+                          if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
+                          if (ob != null && info.size > 0 && muxStarted) {
+                              ob.position(info.offset)
+                              ob.limit(info.offset + info.size)
+                              m.writeSampleData(trackIdx, ob, info)
+                          }
+                          c.releaseOutputBuffer(oi, false)
+                          if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+                      } else if (oi == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                          if (!waitEos) return
+                          idle++
+                          if (idle > 300) return
+                      }
+                  }
+              }
+
+              private fun cleanup() {
+                  try { sysRec?.stop() } catch (e: Exception) { }
+                  try { sysRec?.release() } catch (e: Exception) { }
+                  sysRec = null
+                  try { micRec?.stop() } catch (e: Exception) { }
+                  try { micRec?.release() } catch (e: Exception) { }
+                  micRec = null
+                  try { codec?.stop() } catch (e: Exception) { }
+                  try { codec?.release() } catch (e: Exception) { }
+                  codec = null
+                  try { if (muxStarted) muxer?.stop() } catch (e: Exception) { }
+                  try { muxer?.release() } catch (e: Exception) { }
+                  muxer = null
+                  muxStarted = false
+              }
+          }
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/java/com/renjana/recorder/CaptureActivity.kt')
+          cat > 'app/src/main/java/com/renjana/recorder/CaptureActivity.kt' <<'REC_EOF_MARKER'
+          package com.renjana.recorder
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.projection.MediaProjectionManager
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.core.content.ContextCompat
+
+          /** Activity transparan: meminta izin rekam layar lalu memulai perekaman. Dipakai tombol di aplikasi dan di pintasan melayang. */
+          class CaptureActivity : ComponentActivity() {
+              private val projLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+                  val data = r.data
+                  if (r.resultCode == Activity.RESULT_OK && data != null) startRec(r.resultCode, data)
+                  finish()
+              }
+
+              private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+                  requestProjection()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Cfg.load(this)
+                  if (Rec.state != 0) {
+                      finish()
+                      return
+                  }
+                  if (savedInstanceState != null) return
+                  Rec.error = null
+                  val needMic = Cfg.audio != 0 &&
+                      checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                  if (needMic) permLauncher.launch(Manifest.permission.RECORD_AUDIO) else requestProjection()
+              }
+
+              private fun requestProjection() {
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  projLauncher.launch(mpm.createScreenCaptureIntent())
+              }
+
+              private fun startRec(code: Int, data: Intent) {
+                  val i = Intent(this, RecorderService::class.java).setAction(RecorderService.A_START)
+                      .putExtra("code", code)
+                      .putExtra("data", data)
+                      .putExtra("short", RES_SHORT[Cfg.res])
+                      .putExtra("bitrate", BITRATES[Cfg.bitrate])
+                      .putExtra("fps", FPS_OPTS[Cfg.fps])
+                      .putExtra("orient", Cfg.orient)
+                      .putExtra("audio", Cfg.audio)
+                      .putExtra("lock", Cfg.stopOnLock)
+                  ContextCompat.startForegroundService(this, i)
+              }
+          }
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/java/com/renjana/recorder/MainActivity.kt')
+          cat > 'app/src/main/java/com/renjana/recorder/MainActivity.kt' <<'REC_EOF_MARKER'
+          package com.renjana.recorder
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.provider.Settings
+          import android.os.Build
+          import android.os.Bundle
+          import android.util.DisplayMetrics
+          import android.view.WindowManager
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.Canvas
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.border
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.alpha
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.geometry.CornerRadius
+          import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.geometry.Size
+          import androidx.compose.ui.graphics.Brush
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.Path
+          import androidx.compose.ui.graphics.StrokeCap
+          import androidx.compose.ui.graphics.StrokeJoin
+          import androidx.compose.ui.graphics.drawscope.Stroke
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextAlign
+          import androidx.compose.ui.unit.Dp
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.core.content.ContextCompat
+          import kotlinx.coroutines.delay
+          import kotlin.math.cos
+          import kotlin.math.sin
+
+          private val Cyan = Color(0xFF5CE1FF)
+          private val ValueC = Color(0xFF45C8F2)
+          private val LabelC = Color(0xFF86BDD6)
+          private val Muted = Color(0xFF9AA6B8)
+          private val IconC = Color(0xFFB4C0D2)
+          private val LineC = Color.White.copy(alpha = 0.08f)
+          private val CardBorder = Color.White.copy(alpha = 0.10f)
+          private val CardBrush = Brush.verticalGradient(listOf(Color(0xFF1C2433), Color(0xFF151C29)))
+          private val BgBrush = Brush.verticalGradient(listOf(Color(0xFF16233A), Color(0xFF0B111D), Color(0xFF070A12)))
+          private val PillBrush = Brush.horizontalGradient(listOf(Color(0xFFCFC8BC), Color(0xFFB5DDF0), Color(0xFF8ED8FF)))
+          private val StopBrush = Brush.horizontalGradient(listOf(Color(0xFFFF8A80), Color(0xFFFF5252)))
+
+          class MainActivity : ComponentActivity() {
+              override fun onResume() {
+                  super.onResume()
+                  if (Cfg.floating) {
+                      if (Settings.canDrawOverlays(this)) {
+                          ContextCompat.startForegroundService(this, Intent(this, OverlayService::class.java))
+                      } else {
+                          Cfg.floating = false
+                          Cfg.save(this)
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Cfg.load(this)
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+                          .launch(Manifest.permission.POST_NOTIFICATIONS)
+                  }
+                  setContent {
+                      MaterialTheme(
+                          colorScheme = darkColorScheme(primary = Cyan, background = Color(0xFF0A101B), surface = Color(0xFF111B2C))
+                      ) { App() }
+                  }
+              }
+          }
+
+          @Suppress("DEPRECATION")
+          fun realSize(ctx: Context): Pair<Int, Int> {
+              val dm = DisplayMetrics()
+              ctx.getSystemService(WindowManager::class.java).defaultDisplay.getRealMetrics(dm)
+              return dm.widthPixels to dm.heightPixels
+          }
+
+          private fun fmtTime(ms: Long): String {
+              val s = ms / 1000
+              val h = s / 3600
+              val m = (s % 3600) / 60
+              val sec = s % 60
+              return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%02d:%02d".format(m, sec)
+          }
+
+          // ---------- logo & ikon ----------
+          @Composable
+          fun Logo(dp: Dp = 46.dp) {
+              Canvas(Modifier.size(dp)) {
+                  val w = size.width
+                  val c = Offset(w / 2, w / 2)
+                  val r = w * 0.40f
+                  fun pt(i: Int): Offset {
+                      val a = Math.toRadians(-90.0 + 60.0 * i)
+                      return Offset(c.x + (r * cos(a)).toFloat(), c.y + (r * sin(a)).toFloat())
+                  }
+                  val brush = Brush.linearGradient(listOf(Color(0xFF7DEBFF), Color(0xFF2F6BFF)))
+                  drawCircle(Brush.radialGradient(listOf(Color(0x555CE1FF), Color.Transparent)), radius = w * 0.55f, center = c)
+                  val hex = Path().apply {
+                      moveTo(pt(0).x, pt(0).y)
+                      for (i in 1..5) lineTo(pt(i).x, pt(i).y)
+                      close()
+                  }
+                  drawPath(hex, brush, style = Stroke(width = w * 0.07f, join = StrokeJoin.Round))
+                  for (i in listOf(1, 3, 5)) drawLine(brush, c, pt(i), strokeWidth = w * 0.05f, cap = StrokeCap.Round)
+              }
+          }
+
+          // kind: 0 = orientasi, 1 = resolusi, 2 = frame rate, 3 = kualitas, 4 = suara
+          @Composable
+          fun RowIcon(kind: Int) {
+              Canvas(Modifier.size(24.dp)) {
+                  val w = size.width
+                  val sw = w * 0.075f
+                  val st = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                  when (kind) {
+                      0 -> {
+                          drawRoundRect(IconC, Offset(w * 0.08f, w * 0.2f), Size(w * 0.84f, w * 0.6f), CornerRadius(w * 0.12f), style = st)
+                          val p = Path().apply {
+                              moveTo(w * 0.43f, w * 0.36f); lineTo(w * 0.63f, w * 0.5f); lineTo(w * 0.43f, w * 0.64f); close()
+                          }
+                          drawPath(p, IconC)
+                      }
+                      1 -> {
+                          drawRoundRect(IconC, Offset(w * 0.08f, w * 0.2f), Size(w * 0.84f, w * 0.6f), CornerRadius(w * 0.12f), style = st)
+                          for (i in 0..1) {
+                              val y = w * (0.43f + i * 0.15f)
+                              drawLine(IconC, Offset(w * 0.27f, y), Offset(w * 0.73f, y), strokeWidth = sw * 0.8f, cap = StrokeCap.Round)
+                          }
+                      }
+                      2 -> {
+                          drawRoundRect(IconC, Offset(w * 0.12f, w * 0.1f), Size(w * 0.76f, w * 0.8f), CornerRadius(w * 0.08f), style = st)
+                          drawLine(IconC, Offset(w * 0.3f, w * 0.1f), Offset(w * 0.3f, w * 0.9f), strokeWidth = sw * 0.7f)
+                          drawLine(IconC, Offset(w * 0.7f, w * 0.1f), Offset(w * 0.7f, w * 0.9f), strokeWidth = sw * 0.7f)
+                          val p = Path().apply {
+                              moveTo(w * 0.42f, w * 0.38f); lineTo(w * 0.58f, w * 0.5f); lineTo(w * 0.42f, w * 0.62f); close()
+                          }
+                          drawPath(p, IconC)
+                      }
+                      3 -> {
+                          val p = Path().apply {
+                              moveTo(w * 0.28f, w * 0.22f); lineTo(w * 0.72f, w * 0.22f); lineTo(w * 0.92f, w * 0.42f)
+                              lineTo(w * 0.5f, w * 0.88f); lineTo(w * 0.08f, w * 0.42f); close()
+                          }
+                          drawPath(p, IconC, style = st)
+                          drawLine(IconC, Offset(w * 0.08f, w * 0.42f), Offset(w * 0.92f, w * 0.42f), strokeWidth = sw * 0.8f)
+                      }
+                      else -> {
+                          drawRoundRect(IconC, Offset(w * 0.38f, w * 0.08f), Size(w * 0.24f, w * 0.46f), CornerRadius(w * 0.12f), style = st)
+                          drawArc(IconC, 0f, 180f, false, Offset(w * 0.24f, w * 0.26f), Size(w * 0.52f, w * 0.4f), style = st)
+                          drawLine(IconC, Offset(w * 0.5f, w * 0.66f), Offset(w * 0.5f, w * 0.9f), strokeWidth = sw, cap = StrokeCap.Round)
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun Chevron() {
+              Canvas(Modifier.size(width = 10.dp, height = 16.dp)) {
+                  val p = Path().apply {
+                      moveTo(size.width * 0.2f, size.height * 0.1f)
+                      lineTo(size.width * 0.85f, size.height * 0.5f)
+                      lineTo(size.width * 0.2f, size.height * 0.9f)
+                  }
+                  drawPath(p, ValueC, style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+              }
+          }
+
+          // ---------- komponen ----------
+          @Composable
+          fun Header() {
+              Column(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Logo(46.dp)
+                      Text("RENJANA", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                      Text("app", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF3FD0FF))
+                  }
+                  Spacer(Modifier.height(12.dp))
+                  Text("SCREEN RECORDER", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFFD3D7DE), letterSpacing = 0.5.sp)
+              }
+          }
+
+          @Composable
+          fun Sep() {
+              Box(Modifier.fillMaxWidth().height(1.dp).background(LineC))
+          }
+
+          @Composable
+          fun SettingRow(icon: Int, label: String, value: String, enabled: Boolean, onClick: () -> Unit) {
+              Row(
+                  Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.5f)
+                      .clickable(enabled = enabled, onClick = onClick)
+                      .padding(horizontal = 16.dp, vertical = 16.dp),
+                  verticalAlignment = Alignment.CenterVertically
+              ) {
+                  RowIcon(icon)
+                  Spacer(Modifier.width(14.dp))
+                  Text(label, color = LabelC, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                  Text(value, color = ValueC, fontSize = 15.sp, maxLines = 1)
+                  Spacer(Modifier.width(10.dp))
+                  Chevron()
+              }
+          }
+
+          @Composable
+          fun PickerDialog(title: String, options: List<String>, selected: Int, onPick: (Int) -> Unit, onDismiss: () -> Unit) {
+              AlertDialog(
+                  onDismissRequest = onDismiss,
+                  containerColor = Color(0xFF111B2C),
+                  title = { Text(title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
+                  text = {
+                      Column(Modifier.verticalScroll(rememberScrollState())) {
+                          options.forEachIndexed { i, o ->
+                              val sel = i == selected
+                              Row(
+                                  Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                      .clickable { onPick(i) }
+                                      .padding(horizontal = 12.dp, vertical = 13.dp),
+                                  verticalAlignment = Alignment.CenterVertically
+                              ) {
+                                  Text(
+                                      o, color = if (sel) ValueC else Color.White, fontSize = 15.sp,
+                                      fontWeight = if (sel) FontWeight.Medium else FontWeight.Normal,
+                                      modifier = Modifier.weight(1f)
+                                  )
+                                  if (sel) Text("✓", color = ValueC, fontSize = 15.sp)
+                              }
+                          }
+                      }
+                  },
+                  confirmButton = { TextButton(onClick = onDismiss) { Text("Tutup", color = ValueC) } }
+              )
+          }
+
+          @Composable
+          fun ToggleRow(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+              val sh = RoundedCornerShape(50)
+              Row(
+                  Modifier.fillMaxWidth().clip(sh).background(CardBrush).border(1.dp, CardBorder, sh)
+                      .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically
+              ) {
+                  Text(label, color = Color.White, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                  Switch(
+                      checked = checked, enabled = enabled, onCheckedChange = onChange,
+                      colors = SwitchDefaults.colors(
+                          checkedThumbColor = Color.White, checkedTrackColor = Cyan, checkedBorderColor = Color.Transparent,
+                          uncheckedThumbColor = Muted, uncheckedTrackColor = Color(0xFF2A3342), uncheckedBorderColor = Color.Transparent
+                      )
+                  )
+              }
+          }
+
+          @Composable
+          fun PillButton(text: String, brush: Brush, modifier: Modifier = Modifier, onClick: () -> Unit) {
+              val pill = RoundedCornerShape(50)
+              Box(
+                  modifier.clip(pill).background(brush)
+                      .border(1.dp, Color.White.copy(alpha = 0.45f), pill)
+                      .clickable(onClick = onClick)
+                      .padding(vertical = 15.dp),
+                  contentAlignment = Alignment.Center
+              ) {
+                  Text(text, color = Color(0xFF111827), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+              }
+          }
+
+          @Composable
+          fun App() {
+              val ctx = LocalContext.current
+              val size = remember { realSize(ctx) }
+              val resLabels = listOf(
+                  "Original (${maxOf(size.first, size.second)}×${minOf(size.first, size.second)})",
+                  "1080p", "720p", "480p"
+              )
+              val bitrateLabels = BITRATES.map { "$it Mbps" }
+              val fpsLabels = FPS_OPTS.map { "${it}fps" }
+              var open by remember { mutableStateOf(-1) }
+              val idle = Rec.state == 0
+
+              var tick by remember { mutableStateOf(0L) }
+              LaunchedEffect(Rec.state) {
+                  while (Rec.state != 0) {
+                      tick = Rec.elapsed()
+                      delay(250)
+                  }
+                  tick = 0L
+              }
+
+              val onRecord = {
+                  ctx.startActivity(Intent(ctx, CaptureActivity::class.java))
+              }
+              fun send(action: String) {
+                  ctx.startService(Intent(ctx, RecorderService::class.java).setAction(action))
+              }
+
+              Column(Modifier.fillMaxSize().background(BgBrush).systemBarsPadding()) {
+                  LazyColumn(
+                      Modifier.weight(1f),
+                      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                      verticalArrangement = Arrangement.spacedBy(12.dp)
+                  ) {
+                      item { Header() }
+                      item {
+                          val shape = RoundedCornerShape(22.dp)
+                          Column(
+                              Modifier.fillMaxWidth().padding(top = 14.dp).clip(shape)
+                                  .background(Brush.verticalGradient(listOf(Color(0xFF2B3444), Color(0xFF1B2230))))
+                                  .border(1.dp, Color.White.copy(alpha = 0.18f), shape)
+                                  .padding(vertical = 26.dp),
+                              horizontalAlignment = Alignment.CenterHorizontally
+                          ) {
+                              Text(fmtTime(tick), fontSize = 36.sp, fontWeight = FontWeight.Light, color = Color(0xFFE6E9EF))
+                              Spacer(Modifier.height(4.dp))
+                              Text(
+                                  when (Rec.state) {
+                                      1 -> "Sedang merekam"
+                                      2 -> "Dijeda"
+                                      3 -> "Menyimpan rekaman…"
+                                      else -> "Siap merekam"
+                                  },
+                                  fontSize = 13.sp, color = if (Rec.state == 1) Color(0xFFFF6B6B) else Color(0xFFC9D1DE)
+                              )
+                          }
+                      }
+                      item {
+                          val shape = RoundedCornerShape(18.dp)
+                          Column(Modifier.fillMaxWidth().clip(shape).background(CardBrush).border(1.dp, CardBorder, shape)) {
+                              SettingRow(1, "Resolusi", resLabels[Cfg.res], idle) { open = 0 }
+                              Sep()
+                              SettingRow(3, "Kualitas video", bitrateLabels[Cfg.bitrate], idle) { open = 1 }
+                              Sep()
+                              SettingRow(0, "Orientasi", ORIENT_LABELS[Cfg.orient], idle) { open = 2 }
+                              Sep()
+                              SettingRow(4, "Sumber suara", AUDIO_LABELS[Cfg.audio], idle) { open = 3 }
+                              Sep()
+                              SettingRow(2, "Laju bingkai", fpsLabels[Cfg.fps], idle) { open = 4 }
+                          }
+                      }
+                      item {
+                          ToggleRow("Hentikan saat layar terkunci", Cfg.stopOnLock, idle) { Cfg.stopOnLock = it; Cfg.save(ctx) }
+                      }
+                      item {
+                          ToggleRow("Pintasan melayang", Cfg.floating, true) { on ->
+                              Cfg.floating = on
+                              Cfg.save(ctx)
+                              if (on) {
+                                  if (Settings.canDrawOverlays(ctx)) {
+                                      ContextCompat.startForegroundService(ctx, Intent(ctx, OverlayService::class.java))
+                                  } else {
+                                      ctx.startActivity(
+                                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + ctx.packageName))
+                                      )
+                                  }
+                              } else {
+                                  ctx.stopService(Intent(ctx, OverlayService::class.java))
+                              }
+                          }
+                      }
+                      if (Cfg.floating) {
+                          item {
+                              ToggleRow("Sembunyikan pintasan saat merekam", Cfg.hideFloat, true) { Cfg.hideFloat = it; Cfg.save(ctx) }
+                          }
+                      }
+                      Rec.warn?.let { w ->
+                          item { Text(w, color = Color(0xFFFFC107), fontSize = 12.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center) }
+                      }
+                      Rec.error?.let { e ->
+                          item { Text("Gagal: $e", color = Color(0xFFFF6B6B), fontSize = 13.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center) }
+                      }
+                      Rec.lastUri?.let { uri ->
+                          item {
+                              val shape = RoundedCornerShape(18.dp)
+                              Column(
+                                  Modifier.fillMaxWidth().clip(shape).background(CardBrush).border(1.dp, CardBorder, shape).padding(14.dp)
+                              ) {
+                                  Text("Rekaman terakhir", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                  Text("Tersimpan di Movies/Renjana Recorder", color = Muted, fontSize = 12.sp)
+                                  Row {
+                                      TextButton(onClick = {
+                                          ctx.startActivity(
+                                              Intent(Intent.ACTION_VIEW).setDataAndType(uri, "video/mp4")
+                                                  .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                          )
+                                      }) { Text("Buka", fontSize = 14.sp) }
+                                      TextButton(onClick = {
+                                          val i = Intent(Intent.ACTION_SEND).setType("video/mp4")
+                                              .putExtra(Intent.EXTRA_STREAM, uri)
+                                              .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                          ctx.startActivity(Intent.createChooser(i, "Bagikan"))
+                                      }) { Text("Bagikan", fontSize = 14.sp) }
+                                  }
+                              }
+                          }
+                      }
+                      item {
+                          Text(
+                              "Rekaman disimpan sebagai MP4 (H.264). Jeda dan Lanjutkan bisa dari aplikasi, notifikasi, atau pintasan melayang. Suara sistem tidak bisa direkam dari aplikasi tertentu (mis. yang memblokirnya).",
+                              color = Color(0xFFB5BFCE), fontSize = 12.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
+                          )
+                      }
+                  }
+
+                  Row(
+                      Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                      horizontalArrangement = Arrangement.spacedBy(10.dp)
+                  ) {
+                      when (Rec.state) {
+                          0 -> PillButton("Mulai Rekam", PillBrush, Modifier.weight(1f)) { onRecord() }
+                          1, 2 -> {
+                              PillButton(if (Rec.state == 2) "Lanjutkan" else "Jeda", PillBrush, Modifier.weight(1f)) {
+                                  send(RecorderService.A_TOGGLE)
+                              }
+                              PillButton("Stop", StopBrush, Modifier.weight(1f)) { send(RecorderService.A_STOP) }
+                          }
+                          else -> Box(Modifier.weight(1f).alpha(0.6f)) {
+                              PillButton("Menyimpan…", PillBrush, Modifier.fillMaxWidth()) { }
+                          }
+                      }
+                  }
+              }
+
+              when (open) {
+                  0 -> PickerDialog("Resolusi", resLabels, Cfg.res, { Cfg.res = it; Cfg.save(ctx); open = -1 }) { open = -1 }
+                  1 -> PickerDialog("Kualitas video", bitrateLabels, Cfg.bitrate, { Cfg.bitrate = it; Cfg.save(ctx); open = -1 }) { open = -1 }
+                  2 -> PickerDialog("Orientasi", ORIENT_LABELS, Cfg.orient, { Cfg.orient = it; Cfg.save(ctx); open = -1 }) { open = -1 }
+                  3 -> PickerDialog("Sumber suara", AUDIO_LABELS, Cfg.audio, { Cfg.audio = it; Cfg.save(ctx); open = -1 }) { open = -1 }
+                  4 -> PickerDialog("Laju bingkai", fpsLabels, Cfg.fps, { Cfg.fps = it; Cfg.save(ctx); open = -1 }) { open = -1 }
+              }
+          }
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/java/com/renjana/recorder/OverlayService.kt')
+          cat > 'app/src/main/java/com/renjana/recorder/OverlayService.kt' <<'REC_EOF_MARKER'
+          package com.renjana.recorder
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.graphics.RectF
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.Icon
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.abs
+          import kotlin.math.cos
+          import kotlin.math.sin
+
+          /** Tombol melayang (bubble) + panel kontrol: Rekam, Jeda/Lanjut, Stop, Buka aplikasi, Tutup. */
+          class OverlayService : Service() {
+              companion object {
+                  const val A_CLOSE = "com.renjana.recorder.OVERLAY_CLOSE"
+                  private const val NID = 21
+                  private const val CH = "overlay"
+              }
+
+              private lateinit var wm: WindowManager
+              private var root: LinearLayout? = null
+              private var panel: LinearLayout? = null
+              private var bubble: BubbleView? = null
+              private var timerView: TextView? = null
+              private lateinit var params: WindowManager.LayoutParams
+              private val h = Handler(Looper.getMainLooper())
+              private var lastState = -1
+              private var expanded = false
+              private val poll = object : Runnable {
+                  override fun run() {
+                      refresh()
+                      h.postDelayed(this, 300)
+                  }
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  Cfg.load(this)
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  getSystemService(NotificationManager::class.java)
+                      .createNotificationChannel(NotificationChannel(CH, "Pintasan melayang", NotificationManager.IMPORTANCE_LOW))
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == A_CLOSE) {
+                      Cfg.floating = false
+                      Cfg.save(this)
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  val close = PendingIntent.getService(
+                      this, 0, Intent(this, OverlayService::class.java).setAction(A_CLOSE),
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val n = Notification.Builder(this, CH)
+                      .setSmallIcon(R.drawable.ic_stat_rec)
+                      .setContentTitle("Pintasan melayang aktif")
+                      .setContentText("Ketuk Tutup untuk menyembunyikan tombol melayang")
+                      .setOngoing(true)
+                      .addAction(
+                          Notification.Action.Builder(
+                              Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel), "Tutup", close
+                          ).build()
+                      )
+                      .build()
+                  try {
+                      if (Build.VERSION.SDK_INT >= 34) startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                      else startForeground(NID, n)
+                  } catch (e: Exception) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (!Settings.canDrawOverlays(this)) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (root == null) buildView()
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  h.removeCallbacks(poll)
+                  try { root?.let { wm.removeView(it) } } catch (e: Exception) { }
+                  root = null
+                  super.onDestroy()
+              }
+
+              private fun fmtTime(ms: Long): String {
+                  val s = ms / 1000
+                  return "%02d:%02d".format(s / 60, s % 60)
+              }
+
+              private fun buildView() {
+                  val r = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  val b = BubbleView(this)
+                  b.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                  val p = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(8), dp(4), dp(8), dp(4))
+                      background = GradientDrawable().apply {
+                          setColor(0xE6141E2D.toInt())
+                          cornerRadius = dp(24).toFloat()
+                          setStroke(dp(1), 0x33FFFFFF)
+                      }
+                      visibility = View.GONE
+                  }
+                  val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                  lp.marginStart = dp(6)
+                  p.layoutParams = lp
+                  r.addView(b)
+                  r.addView(p)
+                  root = r
+                  panel = p
+                  bubble = b
+
+                  params = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  params.gravity = Gravity.TOP or Gravity.START
+                  params.x = dp(8)
+                  params.y = dp(220)
+
+                  var downX = 0f
+                  var downY = 0f
+                  var startX = 0
+                  var startY = 0
+                  var moved = false
+                  b.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = e.rawX; downY = e.rawY
+                              startX = params.x; startY = params.y
+                              moved = false
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = e.rawX - downX
+                              val dy = e.rawY - downY
+                              if (abs(dx) > dp(8) || abs(dy) > dp(8)) moved = true
+                              if (moved) {
+                                  params.x = startX + dx.toInt()
+                                  params.y = startY + dy.toInt()
+                                  try { wm.updateViewLayout(r, params) } catch (x: Exception) { }
+                              }
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) setExpanded(!expanded)
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+                  try {
+                      wm.addView(r, params)
+                  } catch (e: Exception) {
+                      stopSelf()
+                      return
+                  }
+                  lastState = -1
+                  h.removeCallbacks(poll)
+                  h.post(poll)
+              }
+
+              private fun setExpanded(v: Boolean) {
+                  expanded = v
+                  panel?.visibility = if (v) View.VISIBLE else View.GONE
+              }
+
+              private fun btn(kind: Int, onClick: () -> Unit): View {
+                  val v = IconBtn(this, kind)
+                  v.layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                  v.setOnClickListener { onClick() }
+                  return v
+              }
+
+              private fun sendRec(action: String) {
+                  startService(Intent(this, RecorderService::class.java).setAction(action))
+              }
+
+              private fun rebuildPanel(st: Int) {
+                  val p = panel ?: return
+                  p.removeAllViews()
+                  timerView = null
+                  when (st) {
+                      0 -> {
+                          p.addView(btn(0) {
+                              setExpanded(false)
+                              startActivity(Intent(this, CaptureActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          })
+                          p.addView(btn(4) {
+                              setExpanded(false)
+                              startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          })
+                          p.addView(btn(5) {
+                              Cfg.floating = false
+                              Cfg.save(this)
+                              stopSelf()
+                          })
+                      }
+                      1, 2 -> {
+                          val t = TextView(this).apply {
+                              setTextColor(0xFFFFFFFF.toInt())
+                              textSize = 13f
+                              setPadding(dp(6), 0, dp(6), 0)
+                          }
+                          timerView = t
+                          p.addView(t)
+                          p.addView(btn(if (st == 1) 1 else 2) { sendRec(RecorderService.A_TOGGLE) })
+                          p.addView(btn(3) { sendRec(RecorderService.A_STOP) })
+                      }
+                      else -> {
+                          val t = TextView(this).apply {
+                              setTextColor(0xFFFFFFFF.toInt())
+                              textSize = 13f
+                              text = "Menyimpan…"
+                              setPadding(dp(6), dp(8), dp(6), dp(8))
+                          }
+                          p.addView(t)
+                      }
+                  }
+              }
+
+              private fun refresh() {
+                  val st = Rec.state
+                  if (st != lastState) {
+                      lastState = st
+                      rebuildPanel(st)
+                  }
+                  timerView?.text = fmtTime(Rec.elapsed())
+                  bubble?.let {
+                      it.recording = st == 1
+                      it.paused = st == 2
+                      it.invalidate()
+                  }
+                  root?.visibility = if (st != 0 && Cfg.hideFloat) View.GONE else View.VISIBLE
+              }
+          }
+
+          class BubbleView(ctx: Context) : View(ctx) {
+              var recording = false
+              var paused = false
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              override fun onDraw(c: Canvas) {
+                  val w = width.toFloat()
+                  val cx = w / 2
+                  val cy = height / 2f
+                  p.style = Paint.Style.FILL
+                  p.color = 0xE60F1A2B.toInt()
+                  c.drawCircle(cx, cy, w * 0.48f, p)
+                  p.style = Paint.Style.STROKE
+                  p.strokeWidth = w * 0.04f
+                  p.color = if (recording) 0xFFFF5252.toInt() else 0xFF5CE1FF.toInt()
+                  c.drawCircle(cx, cy, w * 0.47f, p)
+                  // logo heksagon
+                  val r = w * 0.26f
+                  val hex = Path()
+                  for (i in 0..5) {
+                      val a = Math.toRadians(-90.0 + 60.0 * i)
+                      val x = cx + (r * cos(a)).toFloat()
+                      val y = cy + (r * sin(a)).toFloat()
+                      if (i == 0) hex.moveTo(x, y) else hex.lineTo(x, y)
+                  }
+                  hex.close()
+                  p.color = 0xFF5CE1FF.toInt()
+                  p.strokeWidth = w * 0.045f
+                  p.strokeJoin = Paint.Join.ROUND
+                  c.drawPath(hex, p)
+                  for (i in intArrayOf(1, 3, 5)) {
+                      val a = Math.toRadians(-90.0 + 60.0 * i)
+                      c.drawLine(cx, cy, cx + (r * cos(a)).toFloat(), cy + (r * sin(a)).toFloat(), p)
+                  }
+                  if (recording || paused) {
+                      p.style = Paint.Style.FILL
+                      p.color = if (recording) 0xFFFF5252.toInt() else 0xFFFFC107.toInt()
+                      c.drawCircle(w * 0.82f, w * 0.18f, w * 0.1f, p)
+                  }
+              }
+          }
+
+          // kind: 0 = rekam, 1 = jeda, 2 = lanjut, 3 = stop, 4 = buka aplikasi, 5 = tutup
+          class IconBtn(ctx: Context, private val kind: Int) : View(ctx) {
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              override fun onDraw(c: Canvas) {
+                  val w = width.toFloat()
+                  val cx = w / 2
+                  val cy = height / 2f
+                  val r = w * 0.2f
+                  p.strokeJoin = Paint.Join.ROUND
+                  p.strokeCap = Paint.Cap.ROUND
+                  when (kind) {
+                      0 -> {
+                          p.style = Paint.Style.STROKE; p.strokeWidth = w * 0.06f; p.color = 0xFFFF5252.toInt()
+                          c.drawCircle(cx, cy, r * 1.55f, p)
+                          p.style = Paint.Style.FILL
+                          c.drawCircle(cx, cy, r, p)
+                      }
+                      1 -> {
+                          p.style = Paint.Style.FILL; p.color = 0xFFFFFFFF.toInt()
+                          c.drawRect(cx - r * 0.95f, cy - r, cx - r * 0.25f, cy + r, p)
+                          c.drawRect(cx + r * 0.25f, cy - r, cx + r * 0.95f, cy + r, p)
+                      }
+                      2 -> {
+                          p.style = Paint.Style.FILL; p.color = 0xFFFFFFFF.toInt()
+                          val t = Path()
+                          t.moveTo(cx - r * 0.8f, cy - r * 1.1f)
+                          t.lineTo(cx + r * 1.1f, cy)
+                          t.lineTo(cx - r * 0.8f, cy + r * 1.1f)
+                          t.close()
+                          c.drawPath(t, p)
+                      }
+                      3 -> {
+                          p.style = Paint.Style.FILL; p.color = 0xFFFF6B6B.toInt()
+                          c.drawRoundRect(RectF(cx - r, cy - r, cx + r, cy + r), w * 0.05f, w * 0.05f, p)
+                      }
+                      4 -> {
+                          p.style = Paint.Style.STROKE; p.strokeWidth = w * 0.055f; p.color = 0xFF5CE1FF.toInt()
+                          val hex = Path()
+                          for (i in 0..5) {
+                              val a = Math.toRadians(-90.0 + 60.0 * i)
+                              val x = cx + (r * 1.35f * cos(a)).toFloat()
+                              val y = cy + (r * 1.35f * sin(a)).toFloat()
+                              if (i == 0) hex.moveTo(x, y) else hex.lineTo(x, y)
+                          }
+                          hex.close()
+                          c.drawPath(hex, p)
+                      }
+                      else -> {
+                          p.style = Paint.Style.STROKE; p.strokeWidth = w * 0.06f; p.color = 0xFFB4C0D2.toInt()
+                          c.drawLine(cx - r, cy - r, cx + r, cy + r, p)
+                          c.drawLine(cx + r, cy - r, cx - r, cy + r, p)
+                      }
+                  }
+              }
+          }
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/java/com/renjana/recorder/Rec.kt')
+          cat > 'app/src/main/java/com/renjana/recorder/Rec.kt' <<'REC_EOF_MARKER'
+          package com.renjana.recorder
+
+          import android.content.Context
+          import android.net.Uri
+          import android.os.SystemClock
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.setValue
+
+          val RES_SHORT = intArrayOf(0, 1080, 720, 480)          // 0 = ukuran layar asli
+          val BITRATES = intArrayOf(4, 8, 12, 16, 24, 32)         // Mbps
+          val FPS_OPTS = intArrayOf(24, 30, 60)
+          val ORIENT_LABELS = listOf("Otomatis", "Potret", "Lanskap")
+          val AUDIO_LABELS = listOf("Tidak ada", "Mikrofon", "Sistem", "Keduanya")
+          const val ACTION_QUICK = "com.renjana.recorder.QUICK_START"
+
+          object Rec {
+              var state by mutableStateOf(0)            // 0 = siap, 1 = merekam, 2 = dijeda, 3 = menyimpan
+              var warn by mutableStateOf<String?>(null)
+              var quickStart by mutableStateOf(false)
+              var lastUri by mutableStateOf<Uri?>(null)
+              var error by mutableStateOf<String?>(null)
+              var accumMs = 0L
+              var segStart = 0L
+
+              fun elapsed(): Long = accumMs + if (state == 1) SystemClock.elapsedRealtime() - segStart else 0L
+          }
+
+          object Cfg {
+              var res by mutableStateOf(0)
+              var bitrate by mutableStateOf(3)
+              var orient by mutableStateOf(0)
+              var audio by mutableStateOf(0)
+              var fps by mutableStateOf(1)
+              var stopOnLock by mutableStateOf(true)
+              var floating by mutableStateOf(false)
+              var hideFloat by mutableStateOf(false)
+
+              fun load(ctx: Context) {
+                  val sp = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                  res = sp.getInt("res", 0).coerceIn(0, RES_SHORT.size - 1)
+                  bitrate = sp.getInt("bitrate", 3).coerceIn(0, BITRATES.size - 1)
+                  orient = sp.getInt("orient", 0).coerceIn(0, 2)
+                  audio = sp.getInt("audio", 0).coerceIn(0, 3)
+                  fps = sp.getInt("fps", 1).coerceIn(0, FPS_OPTS.size - 1)
+                  stopOnLock = sp.getBoolean("lock", true)
+                  floating = sp.getBoolean("floating", false)
+                  hideFloat = sp.getBoolean("hidefloat", false)
+              }
+
+              fun save(ctx: Context) {
+                  ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).edit()
+                      .putInt("res", res).putInt("bitrate", bitrate).putInt("orient", orient)
+                      .putInt("audio", audio).putInt("fps", fps).putBoolean("lock", stopOnLock)
+                      .putBoolean("floating", floating).putBoolean("hidefloat", hideFloat)
+                      .apply()
+              }
+          }
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/java/com/renjana/recorder/RecorderService.kt')
+          cat > 'app/src/main/java/com/renjana/recorder/RecorderService.kt' <<'REC_EOF_MARKER'
+          package com.renjana.recorder
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import android.graphics.drawable.Icon
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.MediaCodec
+          import android.media.MediaExtractor
+          import android.media.MediaFormat
+          import android.media.MediaMuxer
+          import android.media.MediaRecorder
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.ParcelFileDescriptor
+          import android.os.SystemClock
+          import android.provider.MediaStore
+          import android.util.DisplayMetrics
+          import android.view.WindowManager
+          import java.io.File
+          import java.io.FileDescriptor
+          import java.nio.ByteBuffer
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class RecorderService : Service() {
+              companion object {
+                  const val A_START = "com.renjana.recorder.START"
+                  const val A_TOGGLE = "com.renjana.recorder.TOGGLE"
+                  const val A_STOP = "com.renjana.recorder.STOP"
+                  private const val NID = 11
+                  private const val NID_DONE = 12
+                  private const val CH = "rec"
+                  private const val CH_DONE = "rec_done"
+              }
+
+              private var projection: MediaProjection? = null
+              private var recorder: MediaRecorder? = null
+              private var display: VirtualDisplay? = null
+              private var pfd: ParcelFileDescriptor? = null
+              private var outUri: Uri? = null
+              private var videoTmp: File? = null
+              private var audioTmp: File? = null
+              private var audio: AudioCapture? = null
+              private var receiver: BroadcastReceiver? = null
+              private var active = false
+              private var curW = 0
+              private var curH = 0
+              private var audioMode = 0
+              private val main = Handler(Looper.getMainLooper())
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel(CH, "Perekaman layar", NotificationManager.IMPORTANCE_LOW))
+                  nm.createNotificationChannel(NotificationChannel(CH_DONE, "Hasil rekaman", NotificationManager.IMPORTANCE_DEFAULT))
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      A_START -> handleStart(intent)
+                      A_TOGGLE -> toggle()
+                      A_STOP -> finish()
+                      else -> if (!active && Rec.state == 0) stopSelf()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  if (active) finish()
+                  super.onDestroy()
+              }
+
+              // ---------- notifikasi ----------
+              private fun openApp(): PendingIntent = PendingIntent.getActivity(
+                  this, 0,
+                  Intent(this, MainActivity::class.java)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                  PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+              )
+
+              private fun actionPi(code: Int, action: String): PendingIntent = PendingIntent.getService(
+                  this, code, Intent(this, RecorderService::class.java).setAction(action),
+                  PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+              )
+
+              private fun notif(preparing: Boolean): Notification {
+                  val b = Notification.Builder(this, CH)
+                      .setSmallIcon(R.drawable.ic_stat_rec)
+                      .setContentTitle("Renjana Screen Recorder")
+                      .setOngoing(true)
+                      .setOnlyAlertOnce(true)
+                      .setContentIntent(openApp())
+                  if (preparing) return b.setContentText("Mempersiapkan…").build()
+                  if (Rec.state == 3) return b.setContentText("Menyimpan rekaman…").build()
+                  val paused = Rec.state == 2
+                  b.setContentText(if (paused) "Rekaman dijeda" else "Sedang merekam layar")
+                  b.addAction(
+                      Notification.Action.Builder(
+                          Icon.createWithResource(this, if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause),
+                          if (paused) "Lanjutkan" else "Jeda", actionPi(1, A_TOGGLE)
+                      ).build()
+                  )
+                  b.addAction(
+                      Notification.Action.Builder(
+                          Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                          "Stop", actionPi(2, A_STOP)
+                      ).build()
+                  )
+                  return b.build()
+              }
+
+              private fun updateNotif() {
+                  try { getSystemService(NotificationManager::class.java).notify(NID, notif(false)) } catch (e: Exception) { }
+              }
+
+              // Notifikasi hasil: tidak hilang sendiri sampai digeser/dihapus pengguna
+              private fun postResult(uri: Uri?, ok: Boolean, msg: String) {
+                  try {
+                      val b = Notification.Builder(this, CH_DONE)
+                          .setSmallIcon(R.drawable.ic_stat_rec)
+                          .setContentTitle(if (ok) "Rekaman disimpan" else "Rekaman gagal")
+                          .setContentText(msg)
+                          .setAutoCancel(false)
+                      if (ok && uri != null) {
+                          val v = Intent(Intent.ACTION_VIEW).setDataAndType(uri, "video/mp4")
+                              .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                          b.setContentIntent(PendingIntent.getActivity(this, 3, v, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+                      } else b.setContentIntent(openApp())
+                      getSystemService(NotificationManager::class.java).notify(NID_DONE, b.build())
+                  } catch (e: Exception) { }
+              }
+
+              // ---------- mulai ----------
+              @Suppress("DEPRECATION")
+              private fun handleStart(i: Intent) {
+                  if (active || Rec.state == 3) return
+                  var mode = i.getIntExtra("audio", 0).coerceIn(0, 3)
+                  if (mode > 0 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) mode = 0
+                  audioMode = mode
+                  Rec.warn = null
+                  val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                      (if (mode > 0) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
+                  try {
+                      startForeground(NID, notif(true), type)
+                  } catch (e: Exception) {
+                      fail("Gagal memulai layanan: ${e.message}")
+                      return
+                  }
+                  val data = i.getParcelableExtra<Intent>("data")
+                  val code = i.getIntExtra("code", Activity.RESULT_CANCELED)
+                  if (data == null || code != Activity.RESULT_OK) {
+                      fail("Izin rekam layar ditolak")
+                      return
+                  }
+                  try {
+                      val mpm = getSystemService(MediaProjectionManager::class.java)
+                      val p = mpm.getMediaProjection(code, data)
+                      projection = p
+                      p.registerCallback(object : MediaProjection.Callback() {
+                          override fun onStop() {
+                              main.post { if (active) finish() }
+                          }
+                      }, main)
+                      begin(i)
+                  } catch (e: Throwable) {
+                      fail("Gagal merekam: ${e.message}")
+                  }
+              }
+
+              private fun even(v: Double): Int {
+                  val n = Math.round(v).toInt()
+                  return maxOf(2, n - n % 2)
+              }
+
+              private fun align16(v: Int): Int = maxOf(16, v / 16 * 16)
+
+              @Suppress("DEPRECATION")
+              private fun begin(i: Intent) {
+                  val dm = DisplayMetrics()
+                  getSystemService(WindowManager::class.java).defaultDisplay.getRealMetrics(dm)
+                  val shortS = minOf(dm.widthPixels, dm.heightPixels)
+                  val longS = maxOf(dm.widthPixels, dm.heightPixels)
+                  val targetShort = i.getIntExtra("short", 0)
+                  val scale = if (targetShort in 1 until shortS) targetShort.toDouble() / shortS else 1.0
+                  val sOut = even(shortS * scale)
+                  val lOut = even(longS * scale)
+                  val landscape = when (i.getIntExtra("orient", 0)) {
+                      1 -> false
+                      2 -> true
+                      else -> dm.widthPixels > dm.heightPixels
+                  }
+                  val w = if (landscape) lOut else sOut
+                  val h = if (landscape) sOut else lOut
+                  val bitrate = i.getIntExtra("bitrate", 16) * 1_000_000
+                  val fps = i.getIntExtra("fps", 30)
+
+                  val attempts = listOf(
+                      Triple(w, h, fps),
+                      Triple(w, h, minOf(fps, 30)),
+                      Triple(align16(w), align16(h), 30)
+                  )
+                  var last: Exception? = null
+                  var ok = false
+                  for ((aw, ah, af) in attempts) {
+                      try {
+                          prepareRecorder(aw, ah, af, bitrate)
+                          ok = true
+                          break
+                      } catch (e: Exception) {
+                          last = e
+                          releaseAll(true, keepProjection = true)
+                      }
+                  }
+                  if (!ok) throw last ?: IllegalStateException("Perekam tidak bisa disiapkan")
+
+                  display = projection!!.createVirtualDisplay(
+                      "RenjanaRecorder", curW, curH, dm.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, recorder!!.surface, null, null
+                  )
+                  recorder!!.start()
+
+                  if (audioMode >= 2) {
+                      val af = File(cacheDir, "rec_a.m4a")
+                      af.delete()
+                      try {
+                          val ac = AudioCapture(projection!!, audioMode == 3, true, af)
+                          ac.start()
+                          audio = ac
+                          audioTmp = af
+                      } catch (e: Exception) {
+                          audio = null
+                          audioTmp = null
+                          Rec.warn = "Suara sistem tidak bisa direkam (${e.message}). Video direkam tanpa suara."
+                      }
+                  }
+
+                  active = true
+                  Rec.accumMs = 0L
+                  Rec.segStart = SystemClock.elapsedRealtime()
+                  Rec.error = null
+                  Rec.state = 1
+                  if (i.getBooleanExtra("lock", true)) registerLock()
+                  updateNotif()
+              }
+
+              @Suppress("DEPRECATION")
+              private fun newRecorder(): MediaRecorder =
+                  if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else MediaRecorder()
+
+              private fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+              private fun newItem(): Uri? {
+                  val values = ContentValues().apply {
+                      put(MediaStore.MediaColumns.DISPLAY_NAME, "Renjana_" + stamp() + ".mp4")
+                      put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                      put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/Renjana Recorder")
+                      put(MediaStore.MediaColumns.IS_PENDING, 1)
+                  }
+                  return contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+              }
+
+              private fun publish(uri: Uri) {
+                  try {
+                      val v = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                      contentResolver.update(uri, v, null, null)
+                  } catch (e: Exception) { }
+              }
+
+              private fun prepareRecorder(w: Int, h: Int, fps: Int, bitrate: Int) {
+                  val toTemp = audioMode >= 2
+                  if (toTemp) {
+                      val f = File(cacheDir, "rec_v.mp4")
+                      f.delete()
+                      videoTmp = f
+                  } else {
+                      val uri = newItem() ?: throw IllegalStateException("Gagal membuat file")
+                      outUri = uri
+                      pfd = contentResolver.openFileDescriptor(uri, "w")
+                  }
+                  val r = newRecorder()
+                  recorder = r
+                  if (audioMode == 1) r.setAudioSource(MediaRecorder.AudioSource.MIC)
+                  r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                  r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                  r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                  if (audioMode == 1) {
+                      r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                      r.setAudioEncodingBitRate(128_000)
+                      r.setAudioSamplingRate(44_100)
+                  }
+                  r.setVideoSize(w, h)
+                  r.setVideoFrameRate(fps)
+                  r.setVideoEncodingBitRate(bitrate)
+                  if (toTemp) r.setOutputFile(videoTmp!!.absolutePath) else r.setOutputFile(pfd!!.fileDescriptor)
+                  r.prepare()
+                  curW = w
+                  curH = h
+              }
+
+              // ---------- jeda / lanjut ----------
+              private fun toggle() {
+                  val r = recorder ?: return
+                  if (!active) return
+                  try {
+                      if (Rec.state == 1) {
+                          r.pause()
+                          audio?.pause()
+                          Rec.accumMs += SystemClock.elapsedRealtime() - Rec.segStart
+                          Rec.state = 2
+                      } else if (Rec.state == 2) {
+                          r.resume()
+                          audio?.resume()
+                          Rec.segStart = SystemClock.elapsedRealtime()
+                          Rec.state = 1
+                      }
+                  } catch (e: Exception) { }
+                  updateNotif()
+              }
+
+              private fun registerLock() {
+                  val r = object : BroadcastReceiver() {
+                      override fun onReceive(c: Context?, i: Intent?) {
+                          if (active) finish()
+                      }
+                  }
+                  receiver = r
+                  registerReceiver(r, IntentFilter(Intent.ACTION_SCREEN_OFF))
+              }
+
+              private fun unregisterLock() {
+                  receiver?.let { try { unregisterReceiver(it) } catch (e: Exception) { } }
+                  receiver = null
+              }
+
+              // ---------- selesai ----------
+              private fun complete(uri: Uri?, msg: String) {
+                  Rec.state = 0
+                  if (uri != null) Rec.lastUri = uri
+                  try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (e: Exception) { }
+                  postResult(uri, uri != null, msg)
+                  stopSelf()
+              }
+
+              private fun finish() {
+                  if (!active) {
+                      if (Rec.state == 3) return
+                      releaseAll(true)
+                      Rec.state = 0
+                      try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (e: Exception) { }
+                      stopSelf()
+                      return
+                  }
+                  active = false
+                  val uri = outUri
+                  val vTmp = videoTmp
+                  val aTmp = audioTmp
+                  val ac = audio
+                  var okStop = true
+                  try { recorder?.stop() } catch (e: Exception) { okStop = false }
+                  try { ac?.stop() } catch (e: Exception) { }
+                  audio = null
+                  releaseAll(false)
+                  outUri = null
+                  videoTmp = null
+                  audioTmp = null
+
+                  if (vTmp != null) {
+                      if (!okStop) {
+                          vTmp.delete()
+                          aTmp?.delete()
+                          complete(null, "Rekaman terlalu singkat")
+                          return
+                      }
+                      Rec.state = 3
+                      updateNotif()
+                      val audioOk = ac != null && ac.failed == null
+                      Thread {
+                          val res = saveFromTemp(vTmp, if (audioOk) aTmp else null, audioMode >= 2 && !audioOk)
+                          main.post { complete(res.first, res.second) }
+                      }.start()
+                      return
+                  }
+
+                  if (uri != null) {
+                      if (okStop) {
+                          publish(uri)
+                          complete(uri, "Tersimpan di Movies/Renjana Recorder")
+                      } else {
+                          try { contentResolver.delete(uri, null, null) } catch (e: Exception) { }
+                          complete(null, "Rekaman terlalu singkat")
+                      }
+                  } else complete(null, "Rekaman gagal")
+              }
+
+              private fun saveFromTemp(v: File, a: File?, audioLost: Boolean): Pair<Uri?, String> {
+                  try {
+                      if (a != null && a.exists() && a.length() > 0) {
+                          val uri = newItem()
+                          if (uri != null) {
+                              try {
+                                  contentResolver.openFileDescriptor(uri, "rw")!!.use { mux(v, a, it.fileDescriptor) }
+                                  publish(uri)
+                                  return uri to "Tersimpan di Movies/Renjana Recorder"
+                              } catch (e: Exception) {
+                                  try { contentResolver.delete(uri, null, null) } catch (x: Exception) { }
+                              }
+                          }
+                      }
+                      val uri = newItem() ?: return null to "Gagal membuat file"
+                      contentResolver.openOutputStream(uri)!!.use { o -> v.inputStream().use { it.copyTo(o) } }
+                      publish(uri)
+                      val msg = if (audioLost || a != null) "Tersimpan tanpa suara (suara tidak bisa digabung)" else "Tersimpan di Movies/Renjana Recorder"
+                      return uri to msg
+                  } catch (e: Exception) {
+                      return null to "Gagal menyimpan: ${e.message}"
+                  } finally {
+                      v.delete()
+                      a?.delete()
+                  }
+              }
+
+              // Gabungkan video (dari MediaRecorder) dan audio (AAC) ke satu MP4
+              private fun mux(v: File, a: File, fd: FileDescriptor) {
+                  val vx = MediaExtractor()
+                  val ax = MediaExtractor()
+                  var mx: MediaMuxer? = null
+                  try {
+                      vx.setDataSource(v.absolutePath)
+                      ax.setDataSource(a.absolutePath)
+                      val vt = (0 until vx.trackCount).first {
+                          vx.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+                      }
+                      val at = (0 until ax.trackCount).first {
+                          ax.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+                      }
+                      vx.selectTrack(vt)
+                      ax.selectTrack(at)
+                      mx = MediaMuxer(fd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                      val vi = mx.addTrack(vx.getTrackFormat(vt))
+                      val ai = mx.addTrack(ax.getTrackFormat(at))
+                      mx.start()
+                      val buf = ByteBuffer.allocate(8 shl 20)
+                      val info = MediaCodec.BufferInfo()
+                      var vtm = vx.sampleTime
+                      var atm = ax.sampleTime
+                      while (vtm >= 0 || atm >= 0) {
+                          val useV = vtm >= 0 && (atm < 0 || vtm <= atm)
+                          val ex = if (useV) vx else ax
+                          val size = ex.readSampleData(buf, 0)
+                          if (size < 0) {
+                              if (useV) vtm = -1 else atm = -1
+                              continue
+                          }
+                          val flags = if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                          info.set(0, size, ex.sampleTime, flags)
+                          mx.writeSampleData(if (useV) vi else ai, buf, info)
+                          ex.advance()
+                          if (useV) vtm = ex.sampleTime else atm = ex.sampleTime
+                      }
+                      mx.stop()
+                  } finally {
+                      try { mx?.release() } catch (e: Exception) { }
+                      try { vx.release() } catch (e: Exception) { }
+                      try { ax.release() } catch (e: Exception) { }
+                  }
+              }
+
+              private fun fail(msg: String) {
+                  active = false
+                  Rec.error = msg
+                  audio?.let { try { it.stop() } catch (e: Exception) { } }
+                  audio = null
+                  releaseAll(true)
+                  complete(null, msg)
+              }
+
+              private fun releaseAll(deleteFile: Boolean, keepProjection: Boolean = false) {
+                  unregisterLock()
+                  try { display?.release() } catch (e: Exception) { }
+                  display = null
+                  try { recorder?.release() } catch (e: Exception) { }
+                  recorder = null
+                  try { pfd?.close() } catch (e: Exception) { }
+                  pfd = null
+                  if (deleteFile) {
+                      outUri?.let { try { contentResolver.delete(it, null, null) } catch (e: Exception) { } }
+                      videoTmp?.delete()
+                      audioTmp?.delete()
+                      outUri = null
+                      videoTmp = null
+                      audioTmp = null
+                  }
+                  if (!keepProjection) {
+                      try { projection?.stop() } catch (e: Exception) { }
+                      projection = null
+                  }
+              }
+          }
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/res/drawable/ic_fg.xml')
+          cat > 'app/src/main/res/drawable/ic_fg.xml' <<'REC_EOF_MARKER'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:strokeColor="#FF5CE1FF" android:strokeWidth="4" android:strokeLineJoin="round" android:strokeLineCap="round"
+                  android:pathData="M54,28 L76.5,41 L76.5,67 L54,80 L31.5,67 L31.5,41 Z" />
+              <path android:strokeColor="#FF3FA0FF" android:strokeWidth="3" android:strokeLineCap="round"
+                  android:pathData="M54,54 L76.5,41 M54,54 L54,80 M54,54 L31.5,41" />
+          </vector>
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/res/drawable/ic_stat_rec.xml')
+          cat > 'app/src/main/res/drawable/ic_stat_rec.xml' <<'REC_EOF_MARKER'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M12,5a7,7 0 1,0 0.001,0z" />
+          </vector>
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml')
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' <<'REC_EOF_MARKER'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/res/values/colors.xml')
+          cat > 'app/src/main/res/values/colors.xml' <<'REC_EOF_MARKER'
+          <resources><color name="ic_bg">#FF0A101B</color></resources>
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/res/values/strings.xml')
+          cat > 'app/src/main/res/values/strings.xml' <<'REC_EOF_MARKER'
+          <resources><string name="app_name">Renjana app Screen Recorder</string></resources>
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'app/src/main/res/values/themes.xml')
+          cat > 'app/src/main/res/values/themes.xml' <<'REC_EOF_MARKER'
+          <resources>
+              <style name="Theme.App" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">#FF0A101B</item>
+                  <item name="android:statusBarColor">#FF16233A</item>
+                  <item name="android:navigationBarColor">#FF070A12</item>
+              </style>
+          </resources>
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'build.gradle.kts')
+          cat > 'build.gradle.kts' <<'REC_EOF_MARKER'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+          }
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'gradle.properties')
+          cat > 'gradle.properties' <<'REC_EOF_MARKER'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          REC_EOF_MARKER
+          mkdir -p $(dirname 'settings.gradle.kts')
+          cat > 'settings.gradle.kts' <<'REC_EOF_MARKER'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "RenjanaRecorder"
+          include(":app")
+          REC_EOF_MARKER
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: 8.9
+      - name: Build APK
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log
+      - name: Tampilkan penyebab error
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            msg=$(grep -E '^e: |error:|What went wrong|Execution failed|FAILED|Could not resolve|Unresolved|AAPT' -A2 build.log | head -40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Penyebab build gagal::${msg}"
+          else
+            echo "::error title=Gagal sebelum Gradle::Langkah Create project files atau setup gagal"
+          fi
+      - name: Simpan log build
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Renjana-Recorder-APK
+          path: app/build/outputs/apk/debug/*.apk
